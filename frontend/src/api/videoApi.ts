@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { Platform, VideoDetail, SearchResult, DownloadTask } from '../types';
+import type { Platform, VideoDetail, SearchResult, DownloadTask, VideoComment } from '../types';
 
 const api = axios.create({
   baseURL: '/api',
@@ -75,13 +75,20 @@ export const videoApi = {
 
   // 浏览文件夹
   browseFolder: async (current: string) => {
-    const res = await api.get('/browse', { params: { current } });
+    const res = await api.get('/browse', { params: { path: current } });
     return res.data;
   },
 
-  // 获取下载历史（从数据库）
-  getHistory: async (limit: number = 50, status?: string): Promise<{ tasks: DownloadTask[] }> => {
-    const res = await api.get('/downloads', { params: { limit, status } });
+  // 获取下载历史（分页 + 状态筛选）
+  getHistory: async (params: { page?: number; page_size?: number; status?: string } = {}): Promise<{
+    tasks: DownloadTask[];
+    pagination: { page: number; page_size: number; total: number; total_pages: number };
+    counts: Record<string, number>;
+  }> => {
+    const { page = 1, page_size = 20, status } = params;
+    const query = new URLSearchParams({ page: String(page), page_size: String(page_size) });
+    if (status && status !== 'all') query.set('status', status);
+    const res = await api.get(`/downloads?${query}`);
     return res.data;
   },
 
@@ -100,6 +107,44 @@ export const videoApi = {
   getStats: async (): Promise<{ total: number; completed: number; failed: number; downloading: number }> => {
     const res = await api.get('/downloads/stats');
     return res.data;
+  },
+
+  // ===== 评论相关 =====
+
+  // 抓取并保存评论（点赞最高 20 条）
+  fetchComments: async (url: string): Promise<{
+    video_url: string;
+    video_title: string;
+    total_fetched: number;
+    saved: number;
+    message: string;
+  }> => {
+    const res = await api.post('/comments/fetch', { url });
+    return res.data;
+  },
+
+  // 获取已保存的评论
+  getComments: async (url: string): Promise<{
+    video_url: string;
+    count: number;
+    comments: VideoComment[];
+  }> => {
+    const res = await api.get('/comments', { params: { url } });
+    return res.data;
+  },
+
+  // 获取所有已保存评论的视频列表
+  getAllCommentVideos: async (): Promise<{
+    videos: { video_url: string; video_title: string; platform: string; comment_count: number; last_fetched: string }[];
+    total: number;
+  }> => {
+    const res = await api.get('/comments/all');
+    return res.data;
+  },
+
+  // 删除某视频的评论
+  deleteComments: async (url: string): Promise<void> => {
+    await api.delete('/comments', { params: { url } });
   },
 };
 

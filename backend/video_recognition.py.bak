@@ -1,0 +1,782 @@
+"""
+视频内容识别模块
+基于阿里云 OSS 存储和通义千问 VL 大模型实现视频内容识别
+"""
+import os
+import json
+import uuid
+import tempfile
+import subprocess
+import asyncio
+import logging
+from datetime import datetime
+from typing import Optional, List, Dict, Any
+from pathlib import Path
+from dataclasses import dataclass, field
+
+import requests
+from PIL import Image
+
+logger = logging.getLogger(__name__)
+
+# ============= 阿里云配置 =============
+
+# 默认配置（参考 video_oss_util.py）
+DEFAULT_OSS_REGION = "cn-beijing"
+DEFAULT_OSS_BUCKET = "boi-file"
+
+
+def load_aliyun_config() -> Dict[str, str]:
+    """从环境变量加载阿里云配置"""
+    return {
+        'oss_region': os.getenv('OSS_REGION', DEFAULT_OSS_REGION),
+        'oss_bucket': os.getenv('OSS_BUCKET', DEFAULT_OSS_BUCKET),
+        'dashscope_api_key': os.getenv('DASHSCOPE_API_KEY', ''),
+        'enable_oss_upload': os.getenv('ENABLE_OSS_UPLOAD', 'false').lower() == 'true',
+    }
+
+
+def check_aliyun_config() -> tuple[bool, str]:
+    """检查阿里云配置是否完整"""
+    config = load_aliyun_config()
+    missing = []
+    
+    # 只有启用 OSS 上传时才检查 OSS 配置
+    if config['enable_oss_upload']:
+        if not config['oss_region']:
+            missing.append('OSS_REGION')
+        if not config['oss_bucket']:
+            missing.append('OSS_BUCKET')
+    
+    # 始终需要 DashScope API Key
+    if not config['dashscope_api_key']:
+        missing.append('DASHSCOPE_API_KEY')
+    
+    if missing:
+        return False, f"缺少配置: {', '.join(missing)}"
+    return True, "配置完整"
+
+
+# ============= 阿里云 OSS 操作（使用 alibabacloud_oss_v2 SDK）=============
+
+def _get_oss_client():
+    """创建 OSS 客户端（参考 video_oss_util.py）"""
+    try:
+        import alibabacloud_oss_v2 as oss
+        
+        credentials_provider = oss.credentials.EnvironmentVariableCredentialsProvider()
+        cfg = oss.config.load_default()
+        cfg.credentials_provider = credentials_provider
+        
+        config = load_aliyun_config()
+        cfg.region = config['oss_region']
+        
+        client = oss.Client(cfg)
+        return client
+    except ImportError:
+        raise ImportError("alibabacloud_oss_v2 模块未安装，请运行: pip install alibabacloud-oss-v2")
+
+
+def upload_to_oss(local_path: str, file_key: str, config: Optional[Dict[str, str]] = None) -> tuple[bool, str]:
+    """
+    上传文件到阿里云 OSS（使用 alibabacloud_oss_v2 SDK）
+    
+    Args:
+        local_path: 本地文件路径
+        file_key: OSS 对象键名
+        config: 配置字典（可选）
+    
+    Returns:
+        (success, result_url_or_error)
+    """
+    if config is None:
+        config = load_aliyun_config()
+    
+    try:
+        import alibabacloud_oss_v2 as oss
+        
+        # 从环境变量自动加载凭证
+        credentials_provider = oss.credentials.EnvironmentVariableCredentialsProvider()
+        cfg = oss.config.load_default()
+        cfg.credentials_provider = credentials_provider
+        cfg.region = config['oss_region']
+        
+        client = oss.Client(cfg)
+        bucket = config['oss_bucket']
+        
+        # 上传文件
+        result = client.put_object_from_file(
+            oss.PutObjectRequest(
+                bucket=bucket,
+                key=file_key
+            ),
+            local_path
+        )
+        
+        if result.status_code == 200:
+            # 获取预签名 URL
+            signed_url = get_file_url(file_key, config)
+            return True, signed_url
+        return False, f"上传失败: HTTP {result.status_code}"
+        
+    except ImportError:
+        return False, "alibabacloud_oss_v2 模块未安装，请运行: pip install alibabacloud-oss-v2"
+    except Exception as e:
+        return False, f"OSS 上传失败: {str(e)}"
+
+
+def get_file_url(file_key: str, config: Optional[Dict[str, str]] = None, expires: int = 3600) -> str:
+    """
+    获取 OSS 文件的预签名 URL（参考 video_oss_util.py）
+    
+    Args:
+        file_key: OSS 对象键名
+        config: 配置字典（可选）
+        expires: 签名有效期（秒）
+    
+    Returns:
+        预签名 URL
+    """
+    if config is None:
+        config = load_aliyun_config()
+    
+    try:
+        import alibabacloud_oss_v2 as oss
+        
+        credentials_provider = oss.credentials.EnvironmentVariableCredentialsProvider()
+        cfg = oss.config.load_default()
+        cfg.credentials_provider = credentials_provider
+        cfg.region = config['oss_region']
+        
+        client = oss.Client(cfg)
+        bucket = config['oss_bucket']
+        
+        # 生成预签名 GET 请求
+        pre_result = client.presign(
+            oss.GetObjectRequest(
+                bucket=bucket,
+                key=file_key,
+            )
+        )
+        
+        return pre_result.url
+        
+    except Exception as e:
+        logger.error(f"获取预签名 URL 失败: {e}")
+        # 回退：返回公网 URL
+        return f"https://{config['oss_bucket']}.oss-{config['oss_region']}.aliyuncs.com/{file_key}"
+
+
+def delete_from_oss(file_key: str, config: Optional[Dict[str, str]] = None) -> tuple[bool, str]:
+    """从阿里云 OSS 删除文件"""
+    if config is None:
+        config = load_aliyun_config()
+    
+    try:
+        import alibabacloud_oss_v2 as oss
+        
+        credentials_provider = oss.credentials.EnvironmentVariableCredentialsProvider()
+        cfg = oss.config.load_default()
+        cfg.credentials_provider = credentials_provider
+        cfg.region = config['oss_region']
+        
+        client = oss.Client(cfg)
+        bucket = config['oss_bucket']
+        
+        result = client.delete_object(
+            oss.DeleteObjectRequest(
+                bucket=bucket,
+                key=file_key,
+            )
+        )
+        
+        if result.status_code == 204:
+            return True, "删除成功"
+        return False, f"删除失败: HTTP {result.status_code}"
+        
+    except Exception as e:
+        return False, f"OSS 删除失败: {str(e)}"
+
+
+def file_exists_in_oss(file_key: str, config: Optional[Dict[str, str]] = None) -> bool:
+    """检查 OSS 文件是否存在"""
+    if config is None:
+        config = load_aliyun_config()
+    
+    try:
+        import alibabacloud_oss_v2 as oss
+        
+        credentials_provider = oss.credentials.EnvironmentVariableCredentialsProvider()
+        cfg = oss.config.load_default()
+        cfg.credentials_provider = credentials_provider
+        cfg.region = config['oss_region']
+        
+        client = oss.Client(cfg)
+        bucket = config['oss_bucket']
+        
+        result = client.is_object_exist(
+            bucket=bucket,
+            key=file_key,
+        )
+        return result
+        
+    except Exception as e:
+        logger.error(f"检查文件存在失败: {e}")
+        return False
+
+
+# ============= 视频帧提取 =============
+
+def extract_video_frames(
+    video_path: str,
+    output_dir: str,
+    num_frames: int = 8,
+    interval_seconds: float = 0,  # 0 表示使用 num_frames 均匀分布，>0 表示按秒间隔提取
+) -> tuple[bool, List[str], str]:
+    """
+    从视频中提取关键帧
+    
+    Args:
+        video_path: 视频文件路径
+        output_dir: 输出目录
+        num_frames: 提取帧数（默认 8 帧，当 interval_seconds=0 时使用）
+        interval_seconds: 提取间隔（秒），0 表示使用 num_frames 均匀分布，
+                         1 表示每秒一帧，2 表示每2秒一帧
+    
+    Returns:
+        (success, frame_paths, error_message)
+    """
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+        
+        # 获取视频时长
+        ffprobe_cmd = [
+            'ffprobe', '-v', 'error',
+            '-show_entries', 'format=duration',
+            '-of', 'default=noprint_wrappers=1:nokey=1',
+            video_path
+        ]
+        result = subprocess.run(
+            ffprobe_cmd,
+            capture_output=True,
+            text=True,
+            timeout=30
+        )
+        
+        if result.returncode != 0:
+            return False, [], f"获取视频信息失败: {result.stderr}"
+        
+        try:
+            duration = float(result.stdout.strip())
+        except ValueError:
+            return False, [], "无法解析视频时长"
+        
+        frame_paths = []
+        timestamps = []
+        
+        if interval_seconds > 0:
+            # 按时间间隔提取（每秒或每N秒一帧）
+            t = interval_seconds
+            while t < duration:
+                timestamps.append(min(t, duration - 0.1))
+                t += interval_seconds
+            # 确保至少提取一帧
+            if not timestamps and duration > 0:
+                timestamps = [min(interval_seconds, duration / 2)]
+        else:
+            # 智能提取：均匀分布的关键帧
+            for i in range(num_frames):
+                t = duration * i / num_frames + duration / (num_frames * 2)
+                timestamps.append(min(t, duration - 0.1))
+        
+        for i, timestamp in enumerate(timestamps):
+            output_path = os.path.join(output_dir, f"frame_{i:03d}.jpg")
+            
+            cmd = [
+                'ffmpeg', '-y',
+                '-ss', str(timestamp),
+                '-i', video_path,
+                '-vframes', '1',
+                '-q:v', '2',
+                '-s', '1344x768',
+                output_path
+            ]
+            
+            r = subprocess.run(cmd, capture_output=True, timeout=10)
+            if r.returncode == 0 and os.path.exists(output_path):
+                frame_paths.append(output_path)
+        
+        if not frame_paths:
+            return False, [], "未能提取到任何帧，请检查视频文件是否有效"
+        
+        return True, frame_paths, ""
+        
+    except subprocess.TimeoutExpired:
+        return False, [], "帧提取超时"
+    except Exception as e:
+        return False, [], f"帧提取失败: {str(e)}"
+
+
+def extract_video_cover(video_path: str, output_path: str) -> tuple[bool, str]:
+    """提取视频封面（第一帧）"""
+    try:
+        cmd = [
+            'ffmpeg', '-y',
+            '-i', video_path,
+            '-vframes', '1',
+            '-q:v', '2',
+            '-s', '1344x768',
+            output_path
+        ]
+        result = subprocess.run(cmd, capture_output=True, timeout=30)
+        
+        if result.returncode == 0 and os.path.exists(output_path):
+            return True, output_path
+        return False, f"封面提取失败: {result.stderr}"
+        
+    except Exception as e:
+        return False, f"封面提取异常: {str(e)}"
+
+
+# ============= 视频大模型分析 =============
+
+@dataclass
+class VideoAnalysisResult:
+    """视频分析结果"""
+    summary: str = ""           # 视频内容摘要
+    tags: List[str] = field(default_factory=list)  # 标签/关键词
+    categories: List[str] = field(default_factory=list)  # 分类
+    scenes: List[Dict[str, Any]] = field(default_factory=list)  # 场景片段
+    audio_text: str = ""         # 音频/字幕文字
+    entities: List[Dict[str, str]] = field(default_factory=list)  # 识别的实体
+    ocr_text: str = ""          # OCR 识别的文字
+    confidence: float = 0.0     # 置信度
+    model: str = ""             # 使用的模型
+    frames_analyzed: int = 0    # 分析的帧数
+    error: Optional[str] = None
+
+
+async def analyze_video_with_qwen_vl(
+    frame_paths: List[str],
+    video_url: Optional[str] = None,
+    prompt: str = "请详细描述这个视频的内容，包括：1. 视频主要内容 2. 场景和环境 3. 人物活动 4. 关键事件 5. 可能的类别和标签",
+    api_key: str = ""
+) -> VideoAnalysisResult:
+    """
+    使用通义千问 VL 模型分析视频帧
+    
+    Args:
+        frame_paths: 视频帧图片路径列表
+        video_url: 视频的 OSS URL（可选）
+        prompt: 分析提示词
+        api_key: DashScope API Key
+    
+    Returns:
+        VideoAnalysisResult: 分析结果
+    """
+    result = VideoAnalysisResult()
+    
+    if not api_key:
+        result.error = "未配置 DASHSCOPE_API_KEY"
+        return result
+    
+    try:
+        import dashscope
+        from dashscope import MultiModalConversation
+        
+        dashscope.api_key = api_key
+        
+        # 系统提示
+        system_prompt = """你是一个专业的视频内容分析专家。请仔细分析视频中的每一帧画面，用专业、客观的语言描述视频内容。
+
+分析维度：
+1. 视频主题和核心内容
+2. 场景环境描述（室内/室外、具体场景）
+3. 人物活动（如果有）
+4. 关键事件和动作
+5. 文字/字幕内容（OCR）
+6. 视频类型判断（新闻/娱乐/教育/体育/其他）
+7. 推荐标签（3-8个）
+8. 内容安全评估
+
+输出格式（JSON）：
+{
+  "summary": "视频内容摘要（100-300字）",
+  "tags": ["标签1", "标签2", ...],
+  "categories": ["分类1", "分类2"],
+  "scenes": [{"time": "0:00-0:10", "description": "场景描述"}, ...],
+  "entities": [{"type": "人物/地点/物体", "name": "名称"}, ...],
+  "ocr_text": "识别到的文字内容",
+  "confidence": 0.85
+}"""
+        
+        # 用户消息 - 多帧图片
+        user_content = [{"text": prompt}]
+        
+        # 添加帧图片（最多 8 帧）
+        for frame_path in frame_paths[:8]:
+            if os.path.exists(frame_path):
+                compressed_path = compress_image(frame_path)
+                user_content.append({"image": f"file://{compressed_path}"})
+        
+        # 如果有视频 URL，添加视频
+        if video_url:
+            user_content.append({"text": f"\n视频链接（可选参考）: {video_url}"})
+        
+        messages = [
+            {"role": "system", "content": [{"text": system_prompt}]},
+            {"role": "user", "content": user_content}
+        ]
+        
+        # 调用 API
+        response = MultiModalConversation.call(
+            model='qwen-vl-plus',
+            messages=messages,
+            temperature=0.7,
+            max_tokens=2000
+        )
+        
+        if response.status_code == 200:
+            response_text = response.output.choices[0].message.content[0]["text"]
+            
+            # 解析 JSON 响应
+            try:
+                json_start = response_text.find('{')
+                json_end = response_text.rfind('}') + 1
+                if json_start >= 0 and json_end > json_start:
+                    json_str = response_text[json_start:json_end]
+                    analysis = json.loads(json_str)
+                    
+                    result.summary = analysis.get('summary', '')
+                    result.tags = analysis.get('tags', [])
+                    result.categories = analysis.get('categories', [])
+                    result.scenes = analysis.get('scenes', [])
+                    result.entities = analysis.get('entities', [])
+                    result.ocr_text = analysis.get('ocr_text', '')
+                    result.confidence = float(analysis.get('confidence', 0.8))
+                    result.frames_analyzed = len(frame_paths)
+                    result.model = 'qwen-vl-plus'
+                else:
+                    result.summary = response_text[:1000]
+                    result.tags = extract_tags_from_text(response_text)
+                    result.frames_analyzed = len(frame_paths)
+                    result.model = 'qwen-vl-plus'
+            except json.JSONDecodeError:
+                result.summary = response_text[:1000]
+                result.tags = extract_tags_from_text(response_text)
+                result.frames_analyzed = len(frame_paths)
+                result.model = 'qwen-vl-plus'
+        else:
+            result.error = f"API 调用失败: {response.message}"
+            
+    except ImportError:
+        result.error = "dashscope 模块未安装，请运行: pip install dashscope"
+    except Exception as e:
+        result.error = f"分析失败: {str(e)}"
+    
+    return result
+
+
+async def analyze_video_frames_simple(
+    frame_paths: List[str],
+    api_key: str = ""
+) -> VideoAnalysisResult:
+    """
+    简化版视频分析（使用 OpenAI 兼容接口）
+    """
+    result = VideoAnalysisResult()
+    
+    if not api_key:
+        result.error = "未配置 DASHSCOPE_API_KEY"
+        return result
+    
+    try:
+        import base64
+        
+        # 准备图片内容（最多 4 帧）
+        image_contents = []
+        for frame_path in frame_paths[:4]:
+            if os.path.exists(frame_path):
+                with open(frame_path, 'rb') as f:
+                    img_data = base64.b64encode(f.read()).decode('utf-8')
+                image_contents.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{img_data}"}
+                })
+        
+        if not image_contents:
+            result.error = "没有可用的视频帧"
+            return result
+        
+        # 使用 OpenAI 兼容接口调用通义千问 VL
+        # 从环境变量获取代理设置
+        proxies = {
+            "http": os.getenv("HTTP_PROXY") or os.getenv("http_proxy"),
+            "https": os.getenv("HTTPS_PROXY") or os.getenv("https_proxy"),
+        }
+        
+        response = requests.post(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "model": "qwen-vl-plus",
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": """你是一个专业的视频内容分析专家。
+请分析这些视频帧图片，用JSON格式返回分析结果：
+{
+  "summary": "视频内容摘要（100-200字）",
+  "tags": ["标签1", "标签2", "标签3"],
+  "categories": ["分类"],
+  "entities": [{"type": "类型", "name": "名称"}],
+  "confidence": 0.8
+}
+如果无法分析，返回默认JSON格式。"""
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "请分析这段视频的内容："},
+                            *image_contents
+                        ]
+                    }
+                ],
+                "max_tokens": 1500,
+                "temperature": 0.7
+            },
+            timeout=120,
+            proxies=proxies if proxies.get("https") else None
+        )
+        
+        if response.status_code == 200:
+            response_text = response.json()['choices'][0]['message']['content']
+            
+            # 解析 JSON
+            try:
+                json_start = response_text.find('{')
+                json_end = response_text.rfind('}') + 1
+                if json_start >= 0 and json_end > json_start:
+                    json_str = response_text[json_start:json_end]
+                    analysis = json.loads(json_str)
+                    
+                    result.summary = analysis.get('summary', '')
+                    result.tags = analysis.get('tags', [])
+                    result.categories = analysis.get('categories', [])
+                    result.entities = analysis.get('entities', [])
+                    result.confidence = float(analysis.get('confidence', 0.8))
+                    result.frames_analyzed = len(frame_paths)
+                    result.model = 'qwen-vl-plus'
+                else:
+                    result.summary = response_text[:1000]
+                    result.frames_analyzed = len(frame_paths)
+            except json.JSONDecodeError:
+                result.summary = response_text[:1000] if response_text else "分析失败"
+                result.frames_analyzed = len(frame_paths)
+                
+        else:
+            result.error = f"API 调用失败: {response.status_code} - {response.text}"
+            
+    except Exception as e:
+        result.error = f"分析失败: {str(e)}"
+    
+    return result
+
+
+# ============= 辅助函数 =============
+
+def compress_image(image_path: str, max_size: int = 1024) -> str:
+    """压缩图片以减小体积"""
+    try:
+        img = Image.open(image_path)
+        
+        if img.mode in ('RGBA', 'P'):
+            img = img.convert('RGB')
+        
+        width, height = img.size
+        if max(width, height) > max_size:
+            ratio = max_size / max(width, height)
+            new_size = (int(width * ratio), int(height * ratio))
+            img = img.resize(new_size, Image.Resampling.LANCZOS)
+        
+        compressed_path = image_path.replace('.jpg', '_compressed.jpg').replace('.png', '_compressed.png')
+        img.save(compressed_path, 'JPEG', quality=85, optimize=True)
+        
+        return compressed_path
+        
+    except Exception:
+        return image_path
+
+
+def extract_tags_from_text(text: str) -> List[str]:
+    """从文本中提取标签"""
+    import re
+    
+    patterns = [
+        r'标签[：:]\s*([^\n,，]+)',
+        r'tag[s]?[：:]\s*([^\n,，]+)',
+        r'#(\w+)',
+    ]
+    
+    tags = []
+    for pattern in patterns:
+        matches = re.findall(pattern, text, re.IGNORECASE)
+        tags.extend(matches[:3])
+    
+    return list(dict.fromkeys(tags))[:10]
+
+
+def generate_oss_key(video_id: str, filename: str) -> str:
+    """生成 OSS 存储路径"""
+    date_str = datetime.now().strftime('%Y/%m/%d')
+    ext = Path(filename).suffix
+    unique_id = str(uuid.uuid4())[:8]
+    return f"video-recognition/{date_str}/{video_id}_{unique_id}{ext}"
+
+
+# ============= 导出为标准格式 =============
+
+def result_to_dict(result: VideoAnalysisResult) -> Dict[str, Any]:
+    """将分析结果转换为字典"""
+    return {
+        "summary": result.summary,
+        "tags": result.tags,
+        "categories": result.categories,
+        "scenes": result.scenes,
+        "audio_text": result.audio_text,
+        "entities": result.entities,
+        "ocr_text": result.ocr_text,
+        "confidence": result.confidence,
+        "model": result.model,
+        "frames_analyzed": result.frames_analyzed,
+        "error": result.error
+    }
+
+
+def dict_to_result(data: Dict[str, Any]) -> VideoAnalysisResult:
+    """从字典创建分析结果"""
+    return VideoAnalysisResult(
+        summary=data.get('summary', ''),
+        tags=data.get('tags', []),
+        categories=data.get('categories', []),
+        scenes=data.get('scenes', []),
+        audio_text=data.get('audio_text', ''),
+        entities=data.get('entities', []),
+        ocr_text=data.get('ocr_text', ''),
+        confidence=float(data.get('confidence', 0.0)),
+        model=data.get('model', ''),
+        frames_analyzed=data.get('frames_analyzed', 0),
+        error=data.get('error')
+    )
+
+
+# ============= 平台风格解说生成 =============
+
+PLATFORM_STYLES = {
+    "kuaishou": {
+        "name": "快手",
+        "style": "接地气、口语化、简洁有力、情感充沛",
+        "examples": ["老铁们看过来！", "这波操作太秀了！", "必须给我冲！", "家人们，谁懂啊！"],
+    },
+    "douyin": {
+        "name": "抖音",
+        "style": "时尚、年轻化、节奏快、热门梗多",
+        "examples": ["姐妹们！", "这也太绝了吧！", "直接封神！", "不允许你还没看过！"],
+    },
+    "xiaohongshu": {
+        "name": "小红书",
+        "style": "精致、生活方式、有调性、干货实用",
+        "examples": ["姐妹们快码住！", "亲测有效！", "绝绝子！", "这个思路太棒了！"],
+    },
+    "bilibili": {
+        "name": "B站",
+        "style": "梗多、弹幕文化、认真中带皮、知识性强",
+        "examples": ["前方高能！", "禁止ky！", "弹幕护体！", "妙啊！", "格局打开！"],
+    },
+    "youtube": {
+        "name": "YouTube",
+        "style": "国际化、专业、叙事完整",
+        "examples": ["Check this out!", "This is amazing!", "Don't forget to subscribe!", "Like and share!"],
+    },
+}
+
+
+def generate_platform_commentary(
+    result: VideoAnalysisResult,
+    platform: str = "douyin",
+    max_length: int = 300
+) -> str:
+    """
+    根据识别结果生成平台风格的解说词
+    
+    Args:
+        result: 视频分析结果
+        platform: 目标平台 (kuaishou/douyin/xiaohongshu/bilibili/youtube)
+        max_length: 最大长度
+    
+    Returns:
+        平台风格的解说词
+    """
+    platform_info = PLATFORM_STYLES.get(platform, PLATFORM_STYLES["douyin"])
+    
+    # 构建解说词
+    commentary_parts = []
+    
+    # 1. 开场白（根据平台风格）
+    import random
+    intro = random.choice(platform_info["examples"])
+    commentary_parts.append(intro)
+    
+    # 2. 内容摘要（精简版）
+    if result.summary:
+        summary = result.summary[:150]
+        commentary_parts.append(f"这个视频{summary}。")
+    
+    # 3. 标签/亮点
+    if result.tags:
+        tags_str = "、".join(result.tags[:5])
+        commentary_parts.append(f"核心亮点：{tags_str}。")
+    
+    # 4. 分类信息
+    if result.categories:
+        cats = "、".join(result.categories[:2])
+        commentary_parts.append(f"属于{cats}类内容。")
+    
+    # 5. 场景描述（精选）
+    if result.scenes and len(result.scenes) > 0:
+        first_scene = result.scenes[0].get("description", "")[:80]
+        if first_scene:
+            commentary_parts.append(f"开场画面：{first_scene}。")
+    
+    # 6. 结尾引导
+    if platform == "kuaishou":
+        commentary_parts.append("喜欢的家人点个关注，支持一下！")
+    elif platform == "douyin":
+        commentary_parts.append("喜欢的话点个赞，关注不迷路～")
+    elif platform == "xiaohongshu":
+        commentary_parts.append("喜欢记得收藏，关注我获取更多干货！")
+    elif platform == "bilibili":
+        commentary_parts.append("一键三连支持一下，我是你们的宝藏UP主！")
+    elif platform == "youtube":
+        commentary_parts.append("Like and subscribe for more content!")
+    
+    # 组合并限制长度
+    full_commentary = " ".join(commentary_parts)
+    if len(full_commentary) > max_length:
+        full_commentary = full_commentary[:max_length-3] + "..."
+    
+    return full_commentary
+
+
+def get_platform_list() -> List[Dict[str, str]]:
+    """获取支持的平台列表"""
+    return [
+        {"id": "kuaishou", "name": "快手", "style": PLATFORM_STYLES["kuaishou"]["style"]},
+        {"id": "douyin", "name": "抖音", "style": PLATFORM_STYLES["douyin"]["style"]},
+        {"id": "xiaohongshu", "name": "小红书", "style": PLATFORM_STYLES["xiaohongshu"]["style"]},
+        {"id": "bilibili", "name": "B站", "style": PLATFORM_STYLES["bilibili"]["style"]},
+        {"id": "youtube", "name": "YouTube", "style": PLATFORM_STYLES["youtube"]["style"]},
+    ]

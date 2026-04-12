@@ -1,0 +1,1082 @@
+"""
+多平台视频下载器 - 后端
+支持 YouTube、Bilibili、快手、抖音
+"""
+import os
+import json
+import asyncio
+import threading
+import sqlite3
+import subprocess
+from typing import Dict, List, Optional, Any
+from pathlib import Path
+from datetime import datetime
+from dataclasses import dataclass, field
+from enum import Enum
+
+# ============= 代理设置（必须在所有网络库导入前设置）=============
+# ClashX Pro 使用 fake-ip 模式，Python urllib 不走系统代理会拿到假 IP
+# 强制所有 HTTP/HTTPS 请求走 ClashX Pro 的本地代理
+_PROXY = 'http://127.0.0.1:7890'
+os.environ['HTTP_PROXY'] = _PROXY
+os.environ['HTTPS_PROXY'] = _PROXY
+os.environ['ALL_PROXY'] = _PROXY
+os.environ['NO_PROXY'] = '127.0.0.1,localhost,::1'
+
+# yt-dlp subprocess 用干净环境（不继承代理环境变量，避免双重代理）
+_clean_env = {k: v for k, v in os.environ.items()
+              if k not in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')}
+
+# ClashX Pro fake-ip 模式下 SSL 握手会失败，全局关闭证书验证
+import ssl
+ssl._create_default_https_context = ssl._create_unverified_context
+
+# 同时 patch urllib 的 SSL context
+import urllib.request
+import urllib.error
+try:
+    import certifi
+except ImportError:
+    certifi = None
+
+_orig_https_handler = urllib.request.HTTPSHandler
+
+class _NoVerifyHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kw: __import__('http.client', fromlist=['HTTPSConnection']).HTTPSConnection(
+                host, context=ssl._create_unverified_context(), **{k: v for k, v in kw.items() if k != 'context'}
+            ),
+            req
+        )
+
+urllib.request.install_opener(
+    urllib.request.build_opener(
+        urllib.request.ProxyHandler({'http': _PROXY, 'https': _PROXY}),
+        _NoVerifyHTTPSHandler(),
+    )
+)
+
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Query, Body
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import yt_dlp
+
+app = FastAPI(title="Video Downloader API", version="1.0.0")
+
+# CORS 配置
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ============= POT Server（bgutil-ytdlp-pot-provider）=============
+_POT_SERVER_DIR = '/tmp/bgutil-ytdlp-pot-provider/server'
+_pot_proc = None
+
+def start_pot_server():
+    """启动 bgutil POT server（如果目录存在）"""
+    global _pot_proc
+    if not os.path.exists(os.path.join(_POT_SERVER_DIR, 'build', 'main.js')):
+        print("[POT] bgutil server 未找到，跳过启动")
+        return
+    try:
+        _pot_proc = subprocess.Popen(
+            ['node', 'build/main.js'],
+            cwd=_POT_SERVER_DIR,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        print(f"[POT] bgutil POT server 已启动 (pid={_pot_proc.pid}，端口 4416)")
+    except Exception as e:
+        print(f"[POT] 启动失败: {e}")
+
+import atexit
+def _stop_pot_server():
+    if _pot_proc and _pot_proc.poll() is None:
+        _pot_proc.terminate()
+atexit.register(_stop_pot_server)
+
+
+# ============= 数据库配置 =============
+
+DB_PATH = os.path.join(os.path.dirname(__file__), "downloads.db")
+
+def init_db():
+    """初始化数据库"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS download_history (
+            task_id TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            resolution TEXT,
+            output_path TEXT,
+            status TEXT NOT NULL,
+            progress REAL DEFAULT 0,
+            speed TEXT,
+            filename TEXT,
+            error TEXT,
+            logs TEXT,
+            created_at TEXT NOT NULL,
+            completed_at TEXT,
+            video_title TEXT,
+            video_thumbnail TEXT,
+            video_duration INTEGER,
+            platform TEXT
+        )
+    ''')
+    # 配置表
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS config (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    ''')
+    # 评论表：保存每个视频点赞数最高的 20 条评论
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS video_comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            video_url TEXT NOT NULL,
+            video_title TEXT,
+            platform TEXT,
+            comment_id TEXT,
+            author TEXT,
+            text TEXT NOT NULL,
+            like_count INTEGER DEFAULT 0,
+            is_pinned INTEGER DEFAULT 0,
+            is_author INTEGER DEFAULT 0,
+            published_at TEXT,
+            fetched_at TEXT NOT NULL,
+            UNIQUE(video_url, comment_id)
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+def get_config_value(key: str, default: str = None) -> str:
+    """获取配置值"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute('SELECT value FROM config WHERE key = ?', (key,))
+    row = cursor.fetchone()
+    conn.close()
+    return row[0] if row else default
+
+def set_config_value(key: str, value: str):
+    """设置配置值"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute('INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)', (key, value))
+    conn.commit()
+    conn.close()
+
+def save_task_to_db(task):
+    """保存任务到数据库"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT OR REPLACE INTO download_history 
+        (task_id, url, resolution, output_path, status, progress, speed, filename, error, logs, created_at, completed_at, video_title, video_thumbnail, video_duration, platform)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (
+        task.task_id,
+        task.url,
+        task.resolution,
+        task.output_path,
+        task.status.value if hasattr(task.status, 'value') else task.status,
+        task.progress,
+        task.speed,
+        task.filename,
+        task.error,
+        json.dumps(task.logs, ensure_ascii=False) if task.logs else '[]',
+        task.created_at,
+        task.completed_at,
+        getattr(task, 'video_title', None),
+        getattr(task, 'video_thumbnail', None),
+        getattr(task, 'video_duration', None),
+        getattr(task, 'platform', None),
+    ))
+    conn.commit()
+    conn.close()
+
+def get_history_from_db(limit: int = 50, status: str = None):
+    """从数据库获取历史记录"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    if status:
+        cursor.execute('''
+            SELECT task_id, url, resolution, output_path, status, progress, speed, filename, error, logs, created_at, completed_at, video_title, video_thumbnail, video_duration, platform
+            FROM download_history 
+            WHERE status = ?
+            ORDER BY created_at DESC 
+            LIMIT ?
+        ''', (status, limit))
+    else:
+        cursor.execute('''
+            SELECT task_id, url, resolution, output_path, status, progress, speed, filename, error, logs, created_at, completed_at, video_title, video_thumbnail, video_duration, platform
+            FROM download_history 
+            ORDER BY created_at DESC 
+            LIMIT ?
+        ''', (limit,))
+    
+    rows = cursor.fetchall()
+    conn.close()
+    
+    return [{
+        'task_id': row[0],
+        'url': row[1],
+        'resolution': row[2],
+        'output_path': row[3],
+        'status': row[4],
+        'progress': row[5],
+        'speed': row[6],
+        'filename': row[7],
+        'error': row[8],
+        'logs': json.loads(row[9]) if row[9] else [],
+        'created_at': row[10],
+        'completed_at': row[11],
+        'video_title': row[12],
+        'video_thumbnail': row[13],
+        'video_duration': row[14],
+        'platform': row[15],
+    } for row in rows]
+
+def delete_task_from_db(task_id: str):
+    """从数据库删除任务"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM download_history WHERE task_id = ?', (task_id,))
+    conn.commit()
+    conn.close()
+
+# 启动时初始化数据库和 POT server
+init_db()
+start_pot_server()
+
+# ============= 数据模型 =============
+
+@app.get("/api/downloads")
+async def get_download_history(
+    status: str = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+):
+    """获取下载历史，支持状态筛选 + 分页"""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+
+    # 构建 WHERE 子句
+    where = "WHERE 1=1"
+    params = []
+    if status and status != 'all':
+        where += " AND status = ?"
+        params.append(status)
+
+    # 查询总数
+    cursor.execute(f"SELECT COUNT(*) FROM download_history {where}", params)
+    total = cursor.fetchone()[0]
+
+    # 各状态数量
+    counts = {}
+    for s in ['pending', 'downloading', 'completed', 'failed', 'cancelled']:
+        cursor.execute(f"SELECT COUNT(*) FROM download_history WHERE status = ?", (s,))
+        counts[s] = cursor.fetchone()[0]
+    counts['all'] = total
+
+    # 分页查询
+    offset = (page - 1) * page_size
+    cursor.execute(f'''
+        SELECT task_id, url, resolution, output_path, status, progress, speed,
+               filename, error, logs, created_at, completed_at,
+               video_title, video_thumbnail, video_duration, platform
+        FROM download_history
+        {where}
+        ORDER BY created_at DESC
+        LIMIT ? OFFSET ?
+    ''', params + [page_size, offset])
+
+    rows = cursor.fetchall()
+    conn.close()
+
+    tasks = [{
+        'task_id': r['task_id'],
+        'url': r['url'],
+        'resolution': r['resolution'],
+        'output_path': r['output_path'],
+        'status': r['status'],
+        'progress': r['progress'],
+        'speed': r['speed'],
+        'filename': r['filename'],
+        'error': r['error'],
+        'logs': json.loads(r['logs']) if r['logs'] else [],
+        'created_at': r['created_at'],
+        'completed_at': r['completed_at'],
+        'video_title': r['video_title'],
+        'video_thumbnail': r['video_thumbnail'],
+        'video_duration': r['video_duration'],
+        'platform': r['platform'],
+    } for r in rows]
+
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+
+    return {
+        "tasks": tasks,
+        "pagination": {
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "total_pages": total_pages,
+        },
+        "counts": counts,
+    }
+
+
+@app.delete("/api/download/{task_id}")
+async def delete_download_history(task_id: str):
+    """删除下载历史记录"""
+    delete_task_from_db(task_id)
+    return {"deleted": task_id}
+
+
+@app.delete("/api/downloads/clear")
+async def clear_download_history(status: str = None):
+    """清空下载历史"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    if status:
+        cursor.execute('DELETE FROM download_history WHERE status = ?', (status,))
+    else:
+        cursor.execute('DELETE FROM download_history')
+    deleted_count = cursor.rowcount
+    conn.commit()
+    conn.close()
+    return {"deleted_count": deleted_count}
+
+
+@app.get("/api/downloads/stats")
+async def get_download_stats():
+    """获取下载统计"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute('SELECT COUNT(*) FROM download_history')
+    total = cursor.fetchone()[0]
+    cursor.execute('SELECT COUNT(*) FROM download_history WHERE status = "completed"')
+    completed = cursor.fetchone()[0]
+    cursor.execute('SELECT COUNT(*) FROM download_history WHERE status = "failed"')
+    failed = cursor.fetchone()[0]
+    cursor.execute('SELECT COUNT(*) FROM download_history WHERE status IN ("downloading","pending")')
+    downloading = cursor.fetchone()[0]
+    conn.close()
+    return {"total": total, "completed": completed, "failed": failed, "downloading": downloading}
+
+
+
+class Platform(str, Enum):
+    YOUTUBE = "youtube"
+    BILIBILI = "bilibili"
+    KUAISHOU = "kuaishou"
+    DOUYIN = "douyin"
+
+
+class DownloadStatus(str, Enum):
+    PENDING = "pending"
+    DOWNLOADING = "downloading"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class VideoInfo(BaseModel):
+    id: str
+    title: str
+    thumbnail: str
+    duration: int
+    platform: str
+    url: str
+    description: Optional[str] = None
+    author: Optional[str] = None
+    upload_date: Optional[str] = None
+
+
+class ResolutionOption(BaseModel):
+    format_id: str
+    ext: str
+    resolution: str
+    filesize: Optional[int] = None
+    note: Optional[str] = None
+
+
+class VideoDetail(BaseModel):
+    video: VideoInfo
+    resolutions: List[ResolutionOption]
+
+
+class DownloadRequest(BaseModel):
+    url: str
+    resolution: str = "best"
+    output_path: str = "./downloads"
+    filename_template: str = "%(title)s.%(ext)s"
+
+
+class DownloadTask(BaseModel):
+    task_id: str
+    url: str
+    resolution: str
+    output_path: str
+    status: DownloadStatus
+    progress: float = 0.0
+    speed: Optional[str] = None
+    eta: Optional[str] = None
+    filename: Optional[str] = None
+    error: Optional[str] = None
+    created_at: str
+    completed_at: Optional[str] = None
+    logs: List[str] = []  # 新增：日志列表
+    video_title: Optional[str] = None  # 视频标题
+
+
+# ============= 全局状态 =============
+
+download_tasks: Dict[str, DownloadTask] = {}
+task_lock = threading.Lock()
+
+
+# ============= 文件名清理函数 =============
+
+def sanitize_filename(title: str) -> str:
+    """
+    清理文件名，移除 Windows/macOS 不允许的字符
+    保留中文、emoji 和常见符号
+    """
+    import re
+    # Windows 文件名不允许的字符: \ / : * ? " < > |
+    # macOS 也有些限制
+    # 移除这些字符
+    cleaned = re.sub(r'[\\/:*?"<>|]', '', title)
+    # 移除控制字符
+    cleaned = re.sub(r'[\x00-\x1f\x7f]', '', cleaned)
+    # 移除多余空格
+    cleaned = re.sub(r'\s+', ' ', cleaned)
+    # 去除首尾空格和点
+    cleaned = cleaned.strip(' .')
+    # 限制长度
+    if len(cleaned) > 100:
+        cleaned = cleaned[:100]
+    return cleaned or "video"
+
+
+# ============= yt-dlp 配置 =============
+
+def get_ydl_opts(
+    output_path: str,
+    filename_template: str,
+    progress_hooks: Optional[List] = None,
+    format_selector: Optional[str] = None
+) -> Dict:
+    """获取 yt-dlp 配置"""
+    opts = {
+        'outtmpl': os.path.join(output_path, filename_template),
+        'quiet': True,
+        'no_warnings': True,
+        'extract_flat': False,
+    }
+    
+    if format_selector:
+        opts['format'] = format_selector
+    else:
+        opts['format'] = 'bestvideo+bestaudio/best'
+    
+    if progress_hooks:
+        opts['progress_hooks'] = progress_hooks
+    
+    return opts
+
+
+def extract_platform(url: str) -> Optional[Platform]:
+    """从 URL 提取平台"""
+    url_lower = url.lower()
+    if 'youtube.com' in url_lower or 'youtu.be' in url_lower:
+        return Platform.YOUTUBE
+    elif 'bilibili.com' in url_lower:
+        return Platform.BILIBILI
+    elif 'kuaishou.com' in url_lower or 'kuaishou.cn' in url_lower:
+        return Platform.KUAISHOU
+    elif 'douyin.com' in url_lower:
+        return Platform.DOUYIN
+    return None
+
+
+def normalize_douyin_url(url: str) -> str:
+    """标准化抖音链接"""
+    # 抖音精选页面链接需要转换为视频链接
+    # https://www.douyin.com/jingxuan?modal_id=xxx -> https://www.douyin.com/video/xxx
+    import re
+    
+    # 检查是否是 jingxuan 页面带 modal_id
+    modal_match = re.search(r'modal_id=(\d+)', url)
+    if modal_match:
+        video_id = modal_match.group(1)
+        return f"https://www.douyin.com/video/{video_id}"
+    
+    # 检查是否是分享短链接
+    # https://v.douyin.com/xxx -> 需要解析重定向
+    if 'v.douyin.com' in url:
+        try:
+            import requests
+            resp = requests.head(url, allow_redirects=True, timeout=10)
+            return resp.url
+        except:
+            pass
+    
+    return url
+
+
+# ============= API 路由 =============
+
+@app.get("/api/platforms")
+async def get_platforms():
+    """获取支持的平台列表"""
+    return {
+        "platforms": [
+            {"id": "youtube", "name": "YouTube", "icon": "▶️"},
+            {"id": "bilibili", "name": "Bilibili", "icon": "📺"},
+            {"id": "kuaishou", "name": "快手", "icon": "🎵"},
+            {"id": "douyin", "name": "抖音", "icon": "🎬"},
+        ]
+    }
+
+
+@app.post("/api/search")
+async def search_videos(keyword: str = Body(...), platforms: List[str] = Body(default=["youtube", "bilibili", "kuaishou", "douyin"])):
+    """搜索视频"""
+    results = []
+    
+    # 构建搜索查询
+    search_query = f"{keyword}"
+    
+    ydl_opts = get_ydl_opts(
+        output_path="./downloads",
+        filename_template="%(id)s.%(ext)s",
+    )
+    ydl_opts['extract_flat'] = 'in_playlist'
+    
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            # 使用搜索引擎查找
+            info = ydl.extract_info(f"ytsearch10:{search_query}", download=False)
+            
+            if info and 'entries' in info:
+                for entry in info['entries']:
+                    platform = extract_platform(entry.get('url', ''))
+                    if platform and platform.value in platforms:
+                        results.append({
+                            "id": entry.get('id', ''),
+                            "title": entry.get('title', 'Unknown'),
+                            "thumbnail": entry.get('thumbnail', ''),
+                            "duration": entry.get('duration', 0),
+                            "platform": platform.value,
+                            "url": entry.get('url', f"https://www.{platform.value}.com/watch?v={entry.get('id')}"),
+                            "description": entry.get('description', ''),
+                            "author": entry.get('uploader', ''),
+                        })
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"搜索失败: {str(e)}")
+    
+    return {"results": results}
+
+
+@app.post("/api/parse")
+async def parse_url(url: str = Body(...)):
+    """解析 URL 获取视频信息"""
+    platform = extract_platform(url)
+    if not platform:
+        raise HTTPException(status_code=400, detail="不支持的平台")
+    
+    if platform == Platform.DOUYIN:
+        url = normalize_douyin_url(url)
+    
+    cmd = [
+        '/Users/boi/anaconda3/envs/video-dl/bin/yt-dlp',
+        '--no-warnings',
+        '--dump-json',
+        '--cookies-from-browser', 'chrome',
+        '--proxy', 'http://127.0.0.1:7890',
+        '--no-check-certificate',
+        '--skip-download',
+        url,
+    ]
+    
+    # 遇到 POT server/player response 错误时最多重试 2 次（共 3 次）
+    last_err = None
+    for attempt in range(3):
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=_clean_env)
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=500, detail="解析超时，请重试")
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"解析失败: {str(e)}")
+
+        if result.returncode == 0:
+            break
+        stderr = result.stderr or ''
+        # POT server/player response 错误 → 重试
+        if attempt < 2 and any(k in stderr for k in ('Failed to extract any player', 'Failed to fetch', 'no player response', 'Connection reset', 'SSL: UNEXPECTED_EOF', 'eof in violation')):
+            last_err = stderr[:200]
+            import time; time.sleep(2)
+            continue
+        last_err = stderr
+        break
+
+    if result.returncode != 0:
+        stderr = last_err or ''
+        if 'sign in' in stderr.lower() or 'bot' in stderr.lower():
+            raise HTTPException(status_code=500, detail="YouTube 需要验证。请在 Chrome 浏览器登录 YouTube 账号后重试。")
+        if 'format' in stderr.lower():
+            raise HTTPException(status_code=500, detail="视频格式不可用。请尝试其他分辨率或视频。")
+        raise HTTPException(status_code=500, detail=f"解析失败: {last_err[:300] if last_err else '未知错误'}")
+    
+    try:
+        info = json.loads(result.stdout.strip().split('\n')[0])
+    except Exception:
+        raise HTTPException(status_code=500, detail="无法解析视频信息")
+    
+    resolutions = []
+    if 'formats' in info:
+        seen = set()
+        for fmt in info['formats']:
+            h = fmt.get('height')
+            vc = fmt.get('vcodec', 'none')
+            if vc != 'none' and h and h not in seen:
+                seen.add(h)
+                resolutions.append({
+                    'format_id': fmt.get('format_id', ''),
+                    'ext': fmt.get('ext', 'mp4'),
+                    'resolution': f"{h}p",
+                    'filesize': fmt.get('filesize') or fmt.get('filesize_approx'),
+                })
+    resolutions.sort(key=lambda x: int(x['resolution'].replace('p','')) if x['resolution'].replace('p','').isdigit() else 0, reverse=True)
+    resolutions.append({'format_id': 'bestaudio', 'ext': 'mp3', 'resolution': '音频', 'filesize': None, 'note': '仅音频'})
+    
+    return {
+        "video": {
+            "id": info.get('id', ''),
+            "title": info.get('title', 'Unknown'),
+            "thumbnail": info.get('thumbnail', ''),
+            "duration": info.get('duration', 0),
+            "platform": platform.value,
+            "url": url,
+            "description": info.get('description', ''),
+            "author": info.get('uploader', ''),
+            "upload_date": info.get('upload_date', ''),
+        },
+        "resolutions": resolutions
+    }
+
+
+@app.post("/api/download")
+async def start_download(request: DownloadRequest, background_tasks: BackgroundTasks):
+    """开始下载视频"""
+    import uuid
+    task_id = str(uuid.uuid4())[:8]
+    os.makedirs(request.output_path, exist_ok=True)
+    
+    task = DownloadTask(
+        task_id=task_id,
+        url=request.url,
+        resolution=request.resolution,
+        output_path=request.output_path,
+        status=DownloadStatus.PENDING,
+        created_at=datetime.now().isoformat(),
+        logs=[f"[{datetime.now().strftime('%H:%M:%S')}] 任务创建，等待下载..."],
+        video_title=None  # 初始化为空，下载时设置
+    )
+    with task_lock:
+        download_tasks[task_id] = task
+    save_task_to_db(task)
+    background_tasks.add_task(download_video, task_id, request)
+    return {"task_id": task_id, "status": "started"}
+
+
+async def download_video(task_id: str, request: DownloadRequest):
+    """下载视频 - 命令行方式"""
+    import subprocess as _subprocess
+    
+    def add_log(msg: str):
+        with task_lock:
+            if task_id in download_tasks:
+                t = download_tasks[task_id]
+                t.logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+                if len(t.logs) > 100:
+                    t.logs = t.logs[-100:]
+    
+    platform = extract_platform(request.url)
+    download_url = request.url
+    if platform == Platform.DOUYIN:
+        download_url = normalize_douyin_url(request.url)
+    
+    if request.resolution == '音频':
+        format_spec = 'bestaudio/best'
+    elif platform == Platform.BILIBILI:
+        format_spec = 'bestvideo[vcodec^=avc1]+bestaudio/bestvideo+bestaudio/best'
+    else:
+        # YouTube: 不指定格式让 yt-dlp+bgutil 自动选择最佳可用格式
+        # 指定格式会导致 SSL EOF，因为 bgutil POT 只对部分 client 有效
+        format_spec = None
+    
+    add_log(f"开始解析: {request.url}")
+    add_log(f"检测到平台: {platform.value if platform else '未知'}")
+    add_log(f"格式选择: {format_spec or '自动选择'}")
+    
+    # 先解析获取视频标题
+    try:
+        parse_cmd = [
+            '/Users/boi/anaconda3/envs/video-dl/bin/yt-dlp',
+            '--no-warnings', '--dump-json', '--skip-download',
+            '--cookies-from-browser', 'chrome',
+            '--proxy', 'http://127.0.0.1:7890',
+            '--no-check-certificate',
+            download_url,
+        ]
+        parse_result = _subprocess.run(parse_cmd, capture_output=True, text=True, timeout=60, env=_clean_env)
+        if parse_result.returncode == 0:
+            import json as _json
+            info = _json.loads(parse_result.stdout.strip())
+            video_title = info.get('title', '')
+            with task_lock:
+                if task_id in download_tasks:
+                    download_tasks[task_id].video_title = video_title
+                    download_tasks[task_id].filename = sanitize_filename(video_title) + '.mp4'
+            add_log(f"视频标题: {video_title}")
+    except Exception as e:
+        add_log(f"获取标题失败: {str(e)[:50]}")
+    
+    add_log("开始下载...")
+    
+    cmd = [
+        '/Users/boi/anaconda3/envs/video-dl/bin/yt-dlp',
+        '--no-warnings',
+        '--cookies-from-browser', 'chrome',
+        '--proxy', 'http://127.0.0.1:7890',
+        '--no-check-certificate',
+    ]
+
+    if format_spec:
+        cmd += ['-f', format_spec]
+
+    cmd += [
+        '--output', os.path.join(request.output_path, '%(title)s.%(ext)s'),
+        '--restrict-filenames',  # 使用安全文件名
+        '--ffmpeg-location', '/opt/homebrew/bin/ffmpeg',
+        '--merge-output-format', 'mp4',
+        '--format-sort', 'vcodec:h264,acodec:aac,res,fps',
+        '--concurrent-fragments', '4',
+        '-R', '20',               # 视频级别重试 20 次（默认 10）
+        '--fragment-retries', '20',  # 分片级别重试 20 次
+        '--no-playlist',
+        '--sleep-requests', '0.5',  # 请求间暂停 0.5 秒，减少瞬时并发
+        '--http-chunk-size', '1M',  # 减小分块大小，提升稳定性
+        '--downloader', 'http',     # 强制用 HTTP 下载器（更稳定）
+    ]
+    
+    if request.resolution == '音频':
+        cmd += ['-x', '--audio-format', 'mp3', '--audio-quality', '0']
+    
+    cmd.append(download_url)
+    
+    try:
+        result = _subprocess.run(cmd, capture_output=True, text=True, timeout=7200, env=_clean_env)
+        
+        if result.returncode == 0:
+            add_log("✅ 下载成功！")
+            with task_lock:
+                if task_id in download_tasks:
+                    t = download_tasks[task_id]
+                    t.status = DownloadStatus.COMPLETED
+                    t.progress = 100
+                    t.completed_at = datetime.now().isoformat()
+                    save_task_to_db(t)
+        else:
+            stderr = (result.stderr or '').strip()
+            stdout = (result.stdout or '').strip()
+            err_msg = stderr or stdout or '未知错误（无输出）'
+            add_log(f"❌ 下载失败: {err_msg[:500]}")
+            with task_lock:
+                if task_id in download_tasks:
+                    t = download_tasks[task_id]
+                    t.status = DownloadStatus.FAILED
+                    t.error = err_msg[:300]
+                    save_task_to_db(t)
+    except _subprocess.TimeoutExpired:
+        add_log("❌ 下载超时（2小时）")
+        with task_lock:
+            if task_id in download_tasks:
+                t = download_tasks[task_id]
+                t.status = DownloadStatus.FAILED
+                t.error = "下载超时"
+                save_task_to_db(t)
+    except Exception as e:
+        add_log(f"❌ 下载异常: {str(e)}")
+        with task_lock:
+            if task_id in download_tasks:
+                t = download_tasks[task_id]
+                t.status = DownloadStatus.FAILED
+                t.error = str(e)
+                save_task_to_db(t)
+
+
+
+# ============= 评论功能 =============
+
+class CommentFetchRequest(BaseModel):
+    url: str
+
+def save_comments_to_db(video_url: str, video_title: str, platform: str, comments: list):
+    """保存评论到数据库，只保留点赞数最高的 20 条"""
+    if not comments:
+        return 0
+    top20 = sorted(comments, key=lambda c: c.get('like_count') or 0, reverse=True)[:20]
+    fetched_at = datetime.now().isoformat()
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM video_comments WHERE video_url = ?', (video_url,))
+    saved = 0
+    for c in top20:
+        try:
+            ts = c.get('timestamp')
+            published_at = datetime.fromtimestamp(ts).isoformat() if ts else None
+            cursor.execute('''
+                INSERT OR REPLACE INTO video_comments
+                (video_url, video_title, platform, comment_id, author, text,
+                 like_count, is_pinned, is_author, published_at, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                video_url, video_title, platform,
+                c.get('id', ''), c.get('author', ''), c.get('text', ''),
+                c.get('like_count') or 0,
+                1 if c.get('is_pinned') else 0,
+                1 if c.get('author_is_uploader') else 0,
+                published_at, fetched_at,
+            ))
+            saved += 1
+        except Exception:
+            continue
+    conn.commit()
+    conn.close()
+    return saved
+
+
+def get_comments_from_db(video_url: str) -> list:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM video_comments WHERE video_url = ? ORDER BY like_count DESC', (video_url,))
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+@app.get("/api/config")
+async def get_config():
+    """获取配置"""
+    output_path = get_config_value('output_path', str(Path.home() / 'Downloads'))
+    return {"output_path": output_path}
+
+
+@app.post("/api/config")
+async def save_config(config: dict):
+    """保存配置"""
+    if 'output_path' in config:
+        set_config_value('output_path', config['output_path'])
+    return {"status": "ok"}
+
+
+@app.get("/api/download/status/{task_id}")
+async def get_task_status(task_id: str):
+    """获取任务实时状态"""
+    with task_lock:
+        task = download_tasks.get(task_id)
+    if task:
+        return {
+            "task_id": task.task_id,
+            "status": task.status,
+            "progress": task.progress,
+            "speed": task.speed,
+            "filename": task.filename,
+            "error": task.error,
+            "logs": task.logs,
+        }
+    # 内存中没有，从数据库查
+    history = get_history_from_db(limit=1, status=None)
+    for t in history:
+        if t['task_id'] == task_id:
+            return t
+    raise HTTPException(status_code=404, detail="任务不存在")
+
+
+@app.post("/api/download/{task_id}/cancel")
+async def cancel_task(task_id: str):
+    """取消下载任务"""
+    with task_lock:
+        task = download_tasks.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    task.status = DownloadStatus.CANCELLED
+    save_task_to_db(task)
+    return {"task_id": task_id, "status": "cancelled"}
+
+
+@app.get("/api/pick-folder")
+async def pick_folder():
+    """调用 macOS 原生文件夹选择对话框"""
+    import subprocess as _sp
+    script = 'tell application "Finder" to set f to choose folder\nreturn POSIX path of f'
+    try:
+        result = _sp.run(['osascript', '-e', script], capture_output=True, text=True, timeout=30)
+        if result.returncode == 0:
+            path = result.stdout.strip()
+            return {"path": path}
+        raise HTTPException(status_code=400, detail="用户取消选择")
+    except _sp.TimeoutExpired:
+        raise HTTPException(status_code=408, detail="选择超时")
+
+
+@app.post("/api/comments/fetch")
+async def fetch_comments(request: CommentFetchRequest):
+    """抓取视频评论并保存到数据库"""
+    url = request.url
+    platform = extract_platform(url)
+    if not platform:
+        raise HTTPException(status_code=400, detail="不支持的平台")
+    if platform != Platform.YOUTUBE:
+        raise HTTPException(status_code=400, detail="目前仅支持 YouTube 评论抓取")
+
+    cmd_base = [
+        '/Users/boi/anaconda3/envs/video-dl/bin/yt-dlp',
+        '--no-warnings',
+        '--get-comments',
+        '--cookies-from-browser', 'chrome',
+        '--proxy', 'http://127.0.0.1:7890',
+        '--no-check-certificate',
+        '--sleep-requests', '0.5',
+        '-R', '10',
+    ]
+
+    # 评论抓取重试 3 次
+    last_err = None
+    for attempt in range(3):
+        try:
+            result = subprocess.run(cmd_base + [url], capture_output=True, text=True, timeout=180, env=_clean_env)
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=500, detail="抓取超时")
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"抓取失败: {str(e)}")
+
+        if result.returncode == 0:
+            break
+        stderr = result.stderr or ''
+        if attempt < 2 and any(k in stderr for k in ('Connection reset', 'SSL', 'EOF', 'Unable to download')):
+            last_err = stderr[:200]
+            import time; time.sleep(2)
+            continue
+        last_err = stderr
+        break
+
+    comments = []
+    if result.returncode == 0 and result.stdout.strip():
+        for line in result.stdout.strip().split('\n'):
+            line = line.strip()
+            if line and line.startswith('{'):
+                try:
+                    c = json.loads(line)
+                    comments.append({
+                        'id': c.get('id', ''),
+                        'author': c.get('author', ''),
+                        'text': c.get('text', ''),
+                        'like_count': c.get('like_count') or 0,
+                        'is_pinned': c.get('is_pinned', False),
+                        'author_is_uploader': c.get('author_is_uploader', False),
+                        'timestamp': c.get('timestamp'),
+                    })
+                except json.JSONDecodeError:
+                    continue
+
+    # 获取视频标题（也重试）
+    video_title = ''
+    for attempt in range(3):
+        try:
+            dump_cmd = [
+                '/Users/boi/anaconda3/envs/video-dl/bin/yt-dlp',
+                '--no-warnings', '--dump-json', '--skip-download',
+                '--cookies-from-browser', 'chrome',
+                '--proxy', 'http://127.0.0.1:7890',
+                '--no-check-certificate',
+                '--sleep-requests', '0.5',
+                url,
+            ]
+            dump_result = subprocess.run(dump_cmd, capture_output=True, text=True, timeout=60, env=_clean_env)
+            if dump_result.returncode == 0 and dump_result.stdout.strip():
+                info = json.loads(dump_result.stdout.strip().split('\n')[0])
+                video_title = info.get('title', '')
+                break
+        except Exception:
+            if attempt < 2:
+                import time; time.sleep(1)
+            continue
+
+    saved = save_comments_to_db(url, video_title, 'youtube', comments)
+    return {
+        "video_url": url,
+        "video_title": video_title,
+        "total_fetched": len(comments),
+        "saved": saved,
+        "message": f"已保存点赞数最高的 {saved} 条评论" if saved > 0 else "未获取到评论（网络不稳定或视频无评论）"
+    }
+
+
+@app.get("/api/comments")
+async def get_comments(url: str = Query(...)):
+    comments = get_comments_from_db(url)
+    return {"video_url": url, "count": len(comments), "comments": comments}
+
+
+@app.delete("/api/comments")
+async def delete_comments(url: str = Query(...)):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM video_comments WHERE video_url = ?', (url,))
+    deleted = cursor.rowcount
+    conn.commit()
+    conn.close()
+    return {"deleted": deleted}
+
+
+@app.get("/api/comments/all")
+async def get_all_comments(limit: int = Query(default=100)):
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT video_url, video_title, platform, COUNT(*) as comment_count, MAX(fetched_at) as last_fetched
+        FROM video_comments GROUP BY video_url ORDER BY last_fetched DESC LIMIT ?
+    ''', (limit,))
+    videos = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return {"videos": videos, "total": len(videos)}
+
+
+# ============= 视频内容识别路由 =============
+from recognition_routes import router as recognition_router
+
+app.include_router(recognition_router)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8001)

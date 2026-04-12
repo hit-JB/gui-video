@@ -36,6 +36,7 @@ export type DownloadStatus = 'pending' | 'downloading' | 'completed' | 'failed' 
 export interface DownloadTask {
   task_id: string;
   url: string;
+  video_title?: string;  // 视频标题（可选）
   resolution: string;
   output_path: string;
   status: DownloadStatus;
@@ -86,4 +87,20 @@ export interface DownloadStats {
   completed: number;
   failed: number;
   downloading: number;
+}
+
+// Comment
+export interface VideoComment {
+  id: number;
+  video_url: string;
+  video_title: string;
+  platform: string;
+  comment_id: string;
+  author: string;
+  text: string;
+  like_count: number;
+  is_pinned: number;
+  is_author: number;
+  published_at: string | null;
+  fetched_at: string;
 }

@@ -1,12 +1,13 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Video, Download, Settings, Play, Trash2, BarChart3 } from 'lucide-react';
+import { Video, Download, BarChart3, Brain } from 'lucide-react';
 import SearchPanel from './components/SearchPanel';
 import VideoCard from './components/VideoCard';
 import DownloadQueue from './components/DownloadQueue';
+import RecognitionPanel from './components/RecognitionPanel';
 import { videoApi } from './api/videoApi';
 import type { Platform, SearchResult, DownloadTask, ResolutionOption, DownloadStats } from './types';
 
-type TabType = 'search' | 'downloads';
+type TabType = 'search' | 'downloads' | 'recognition';
 
 export default function App() {
   // State
@@ -15,6 +16,15 @@ export default function App() {
   const [keyword, setKeyword] = useState('');
   const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(['youtube', 'bilibili', 'kuaishou', 'douyin']);
   const [outputPath, setOutputPath] = useState('/Users/boi/Downloads');
+
+  // 启动时从后端加载保存的下载路径
+  useEffect(() => {
+    fetch('http://localhost:8001/api/settings/output-path')
+      .then(r => r.json())
+      .then(data => { if (data.path) setOutputPath(data.path); })
+      .catch(() => {});
+  }, []);
+
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [downloadTasks, setDownloadTasks] = useState<DownloadTask[]>([]);
@@ -23,6 +33,19 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [taskTimeouts, setTaskTimeouts] = useState<Record<string, number>>({}); // 记录任务超时时间
   const [stats, setStats] = useState<DownloadStats>({ total: 0, completed: 0, failed: 0, downloading: 0 });
+  const [historyFilter, setHistoryFilter] = useState<string>('all'); // 状态筛选
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  // 识别相关状态
+  const [recognitionVideoPath, setRecognitionVideoPath] = useState<string>('');
+  const [recognitionVideoTitle, setRecognitionVideoTitle] = useState<string>('');
+
+  // 筛选变化时重置页码
+  const handleFilterChange = (filter: string) => {
+    setHistoryFilter(filter);
+    setPage(1);
+  };
 
   // 加载平台列表
   useEffect(() => {
@@ -41,18 +64,22 @@ export default function App() {
   useEffect(() => {
     const loadHistory = async () => {
       try {
-        const { tasks } = await videoApi.getHistory(50);
-        setDownloadTasks(tasks);
-        
-        // 也加载统计
-        const statsData = await videoApi.getStats();
-        setStats(statsData);
+        const data = await videoApi.getHistory({ page, status: historyFilter === 'all' ? undefined : historyFilter, page_size: 20 });
+        setDownloadTasks(data.tasks);
+        setStats({
+          total: data.counts?.all || 0,
+          completed: data.counts?.completed || 0,
+          failed: data.counts?.failed || 0,
+          downloading: (data.counts?.downloading || 0) + (data.counts?.pending || 0),
+        });
+        setCounts(data.counts || {});
+        setTotalPages(data.pagination.total_pages);
       } catch (err) {
         console.error('加载历史失败:', err);
       }
     };
     loadHistory();
-  }, []);
+  }, [historyFilter, page]);
 
   // 加载保存的配置（下载路径）
   useEffect(() => {
@@ -153,7 +180,13 @@ export default function App() {
       if (isUrl) {
         // 直接解析 URL
         const detail = await videoApi.parseUrl(keyword);
-        setSearchResults([detail.video]);
+        // 转换为 SearchResult 格式
+        const searchResult: SearchResult = {
+          ...detail.video,
+          description: detail.video.description || '',
+          author: detail.video.author || '',
+        };
+        setSearchResults([searchResult]);
         setVideoDetails({
           [detail.video.id]: { resolutions: detail.resolutions },
         });
@@ -265,6 +298,28 @@ export default function App() {
     }
   }, []);
 
+  // 识别已下载的视频
+  const handleRecognize = useCallback(async (task: DownloadTask) => {
+    // 使用视频标题构建文件名
+    let videoPath = '';
+    if (task.video_title) {
+      // 将标题转换为合法的文件名
+      const safeName = task.video_title
+        .replace(/[<>:"/\|?*]/g, '_')  // 替换非法字符
+        .replace(/\s+/g, '_')           // 空格替换为下划线
+        .substring(0, 100);             // 限制长度
+      videoPath = `${task.output_path}/${safeName}.mp4`;
+    } else if (task.filename) {
+      videoPath = `${task.output_path}/${task.filename}`;
+    } else {
+      videoPath = task.output_path;
+    }
+    
+    setRecognitionVideoPath(videoPath);
+    setRecognitionVideoTitle(task.video_title || task.filename || '已下载视频');
+    setActiveTab('recognition');
+  }, []);
+
   return (
     <div className="min-h-screen bg-primary">
       {/* Header */}
@@ -325,6 +380,19 @@ export default function App() {
                   )}
                 </span>
               </button>
+              <button
+                onClick={() => setActiveTab('recognition')}
+                className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${
+                  activeTab === 'recognition'
+                    ? 'bg-purple-500 text-white'
+                    : 'text-text-secondary hover:text-text-primary'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <Brain className="w-4 h-4" />
+                  AI识别
+                </span>
+              </button>
               </div>
             </div>
           </div>
@@ -343,6 +411,13 @@ export default function App() {
           </div>
         )}
 
+        {activeTab === 'recognition' ? (
+          /* 识别模式：单列全宽布局 */
+          <RecognitionPanel
+            videoUrl={recognitionVideoPath}
+            videoTitle={recognitionVideoTitle}
+          />
+        ) : (
         <div className="grid lg:grid-cols-12 gap-8">
           {/* 左侧：搜索面板 */}
           <div className="lg:col-span-4">
@@ -399,11 +474,19 @@ export default function App() {
                   onDelete={handleDeleteTask}
                   onClearHistory={handleClearHistory}
                   onRedownload={handleRedownload}
+                  onRecognize={handleRecognize}
+                  filter={historyFilter}
+                  onFilterChange={handleFilterChange}
+                  page={page}
+                  totalPages={totalPages}
+                  onPageChange={setPage}
+                  counts={counts}
                 />
               </div>
             )}
           </div>
         </div>
+        )}
       </main>
 
       {/* Footer */}

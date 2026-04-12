@@ -1,19 +1,21 @@
 import { useState } from 'react';
-import { Search, FolderOpen, Loader2, ChevronRight } from 'lucide-react';
-import { Platform } from '../types';
+import { Loader2, FolderOpen, ChevronRight } from 'lucide-react';
 import { videoApi } from '../api/videoApi';
+
+interface Platform { id: string; name: string; icon: string; }
 
 interface SearchPanelProps {
   keyword: string;
-  setKeyword: (v: string) => void;
+  setKeyword: (k: string) => void;
   platforms: Platform[];
   selectedPlatforms: string[];
-  setSelectedPlatforms: (v: string[]) => void;
+  setSelectedPlatforms: (p: string[]) => void;
   outputPath: string;
-  setOutputPath: (v: string) => void;
+  setOutputPath: (p: string) => void;
   onSearch: () => void;
   isSearching: boolean;
-  onPathChange?: (path: string) => void;  // 新增：路径变化回调
+  onPathChange?: (p: string) => void;
+  onSavePath?: () => void;
 }
 
 export default function SearchPanel({
@@ -27,8 +29,8 @@ export default function SearchPanel({
   onSearch,
   isSearching,
   onPathChange,
+  onSavePath,
 }: SearchPanelProps) {
-  const [isPicking, setIsPicking] = useState(false);
   const [showBrowser, setShowBrowser] = useState(false);
   const [browsePath, setBrowsePath] = useState('');
   const [folderEntries, setFolderEntries] = useState<{ name: string; path: string }[]>([]);
@@ -37,31 +39,20 @@ export default function SearchPanel({
 
   const togglePlatform = (platformId: string) => {
     if (selectedPlatforms.includes(platformId)) {
-      setSelectedPlatforms(selectedPlatforms.filter((p) => p !== platformId));
+      setSelectedPlatforms(selectedPlatforms.filter(id => id !== platformId));
     } else {
       setSelectedPlatforms([...selectedPlatforms, platformId]);
     }
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' && !isSearching) {
-      onSearch();
-    }
+  const handlePathInputChange = (path: string) => {
+    setOutputPath(path);
+    if (onPathChange) onPathChange(path);
   };
 
-  const handlePickFolder = async () => {
-    setIsPicking(true);
-    try {
-      const result = await videoApi.pickFolder();
-      if (result.path) {
-        setOutputPath(result.path);
-        if (onPathChange) onPathChange(result.path);
-      }
-    } catch (err) {
-      console.error('选择文件夹失败:', err);
-    } finally {
-      setIsPicking(false);
-    }
+  const handlePickFolder = () => {
+    setShowBrowser(true);
+    loadFolderEntries(outputPath || '/Users/boi');
   };
 
   const handleBrowseOpen = async () => {
@@ -74,8 +65,8 @@ export default function SearchPanel({
     setIsBrowsing(true);
     try {
       const result = await videoApi.browseFolder(path);
-      setBrowsePath(result.current_path);
-      setFolderEntries(result.entries);
+      setBrowsePath(result.path || path);
+      setFolderEntries(result.entries || []);
       setBrowseParent(result.parent);
     } catch (err) {
       console.error('浏览文件夹失败:', err);
@@ -90,59 +81,39 @@ export default function SearchPanel({
     setShowBrowser(false);
   };
 
-  // 输入框直接修改时也保存
-  const handlePathInputChange = (value: string) => {
-    setOutputPath(value);
-    // 防抖保存
-    if (onPathChange && value) {
-      clearTimeout((handlePathInputChange as any).timer);
-      (handlePathInputChange as any).timer = setTimeout(() => {
-        onPathChange(value);
-      }, 1000);
-    }
-  };
-
   const handleGoUp = () => {
     if (browseParent) {
       loadFolderEntries(browseParent);
     }
   };
 
-
   return (
-    <div className="bg-secondary rounded-2xl p-6 border border-border">
-      <h2 className="font-outfit text-xl font-semibold mb-6 flex items-center gap-2">
-        <Search className="w-5 h-5 text-accent" />
-        搜索 & 解析
-      </h2>
-
-      {/* URL/关键词输入 */}
+    <div className="bg-secondary rounded-2xl p-6">
+      {/* 关键词搜索 */}
       <div className="mb-6">
-        <label className="block text-text-secondary text-sm mb-2">
-          视频链接或关键词
-        </label>
+        <label className="block text-text-secondary text-sm mb-2">视频链接或关键词</label>
         <input
           type="text"
           value={keyword}
           onChange={(e) => setKeyword(e.target.value)}
-          onKeyDown={handleKeyDown}
-          placeholder="输入 YouTube/Bilibili/快手/抖音 链接，或搜索关键词..."
+          onKeyDown={(e) => e.key === 'Enter' && onSearch()}
+          placeholder="输入视频链接或关键词"
           className="w-full bg-primary border border-border rounded-xl px-4 py-3 text-text-primary placeholder-text-secondary/50 focus:outline-none focus:border-accent transition-colors"
         />
       </div>
 
       {/* 平台选择 */}
       <div className="mb-6">
-        <label className="block text-text-secondary text-sm mb-3">选择平台</label>
+        <label className="block text-text-secondary text-sm mb-2">选择平台</label>
         <div className="flex flex-wrap gap-2">
           {platforms.map((platform) => (
             <button
               key={platform.id}
               onClick={() => togglePlatform(platform.id)}
-              className={`px-4 py-2 rounded-xl text-sm font-medium transition-all ${
+              className={`px-3 py-1.5 rounded-lg text-sm transition-all ${
                 selectedPlatforms.includes(platform.id)
                   ? 'bg-accent text-white'
-                  : 'bg-primary border border-border text-text-secondary hover:border-text-secondary'
+                  : 'bg-primary border border-border text-text-secondary hover:border-accent'
               }`}
             >
               <span className="mr-1">{platform.icon}</span>
@@ -165,19 +136,27 @@ export default function SearchPanel({
           />
           <button
             onClick={handlePickFolder}
-            disabled={isPicking}
-            className="px-4 py-2 bg-primary border border-border rounded-xl hover:border-accent transition-colors disabled:opacity-50"
+            className="p-2 hover:bg-border rounded-xl transition-colors"
             title="选择文件夹"
           >
             <FolderOpen className="w-5 h-5 text-text-secondary" />
           </button>
           <button
             onClick={() => showBrowser ? setShowBrowser(false) : handleBrowseOpen()}
-            className="px-4 py-2 bg-primary border border-border rounded-xl hover:border-accent transition-colors"
+            className="p-2 hover:bg-border rounded-xl transition-colors"
             title="浏览文件夹"
           >
             <ChevronRight className="w-5 h-5 text-text-secondary" />
           </button>
+          {onSavePath && (
+            <button
+              onClick={onSavePath}
+              className="p-2 hover:bg-border rounded-xl transition-colors"
+              title="保存路径"
+            >
+              <span className="text-sm">💾</span>
+            </button>
+          )}
         </div>
 
         {/* 内嵌文件夹浏览器 */}
@@ -187,20 +166,30 @@ export default function SearchPanel({
               <span className="text-xs text-text-secondary font-mono truncate flex-1">
                 📂 {browsePath}
               </span>
-              {browseParent && (
+              <div className="flex gap-2">
+                {browseParent && (
+                  <button
+                    onClick={handleGoUp}
+                    disabled={isBrowsing}
+                    className="p-1 hover:bg-secondary rounded text-text-secondary text-xs"
+                  >
+                    ⬆️ 返回
+                  </button>
+                )}
                 <button
-                  onClick={handleGoUp}
-                  disabled={isBrowsing}
-                  className="ml-2 p-1 hover:bg-secondary rounded text-text-secondary text-xs"
+                  onClick={() => setShowBrowser(false)}
+                  className="p-1 hover:bg-secondary rounded text-text-secondary text-xs"
                 >
-                  ⬆️ 返回上级
+                  ✕ 关闭
                 </button>
-              )}
+              </div>
             </div>
             {isBrowsing ? (
               <div className="text-center py-4 text-text-secondary text-sm">加载中...</div>
             ) : folderEntries.length === 0 ? (
-              <div className="text-center py-4 text-text-secondary text-sm">空文件夹</div>
+              <div className="text-center py-4 text-text-secondary text-sm">
+                {folderEntries.length === 0 ? '空文件夹' : '无访问权限'}
+              </div>
             ) : (
               <div className="space-y-0.5">
                 {folderEntries.map((entry) => (
@@ -215,12 +204,21 @@ export default function SearchPanel({
                       <span className="truncate">{entry.name}</span>
                     </span>
                     <span className="text-text-secondary opacity-0 group-hover:opacity-100 text-xs">
-                      点击选择
+                      选择
                     </span>
                   </button>
                 ))}
               </div>
             )}
+            {/* 选择当前文件夹按钮 */}
+            <div className="mt-3 pt-2 border-t border-border">
+              <button
+                onClick={() => handleSelectFolder(browsePath)}
+                className="w-full py-2 bg-accent text-white rounded-lg text-sm font-medium hover:opacity-90 transition-opacity"
+              >
+                ✓ 选择此文件夹
+              </button>
+            </div>
           </div>
         )}
       </div>
